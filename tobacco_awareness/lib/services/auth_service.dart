@@ -1,0 +1,482 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:google_sign_in/google_sign_in.dart';
+import '../models/user_model.dart';
+import 'notification_service.dart';
+import 'database_helper.dart';
+import 'backend_service.dart';
+
+class AuthService extends ChangeNotifier {
+  final GoogleSignIn _googleSignIn = GoogleSignIn();
+
+  UserModel? _currentUser;
+  bool _isLoading = false;
+  bool _initialSessionChecked = false;
+
+  UserModel? get currentUser => _currentUser;
+  bool get isLoading => _isLoading;
+  bool get initialSessionChecked => _initialSessionChecked;
+
+  AuthService() {
+    _restoreSession();
+  }
+
+  // ─── SESSION MANAGEMENT ───
+  Future<void> _loadCachedProfile(String userId) async {
+    try {
+      final cachedProfileJson =
+          await DatabaseHelper().getSetting('cached_user_profile_$userId');
+      if (cachedProfileJson != null && cachedProfileJson.isNotEmpty) {
+        final data = jsonDecode(cachedProfileJson);
+        if (data is Map<String, dynamic>) {
+          final quitDateVal = data['quit_date'];
+          _currentUser = UserModel(
+            uid: userId,
+            email: data['email'],
+            displayName: data['display_name'],
+            photoUrl: data['photo_url'],
+            educationalInfo: data['educational_info'],
+            planDuration: data['plan_duration'],
+            quitDate: quitDateVal != null ? DateTime.parse(quitDateVal) : null,
+            aiQuitPlan: data['ai_quit_plan'],
+            age: data['age'],
+            gender: data['gender'],
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint("Error loading cached profile: $e");
+    }
+  }
+
+  Future<void> _restoreSession() async {
+    try {
+      final token = await DatabaseHelper().getSetting('auth_access_token');
+      final userId = await DatabaseHelper().getSetting('auth_user_id');
+      if (userId != null) {
+        BackendService.setAuth(token, userId);
+        await _loadCachedProfile(userId);
+        if (userId == 'guest' && _currentUser == null) {
+          _currentUser = UserModel(
+            uid: 'guest',
+            displayName: 'অতিথি ব্যবহারকারী',
+          );
+        }
+        if (token != null) {
+          await _fetchAndSetProfile();
+        }
+      }
+    } catch (e) {
+      debugPrint("Error restoring session: $e");
+    } finally {
+      _initialSessionChecked = true;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _saveSession(String token, String userId) async {
+    BackendService.setAuth(token, userId);
+    await DatabaseHelper().saveSetting('auth_access_token', token);
+    await DatabaseHelper().saveSetting('auth_user_id', userId);
+  }
+
+  Future<void> _clearSession() async {
+    final uid = BackendService.userId;
+    if (uid != null) {
+      await DatabaseHelper().removeSetting('cached_user_profile_$uid');
+    }
+    BackendService.setAuth(null, null);
+    _currentUser = null;
+    await DatabaseHelper().removeSetting('auth_access_token');
+    await DatabaseHelper().removeSetting('auth_user_id');
+  }
+
+  // ─── PROFILE FETCHING ───
+  Future<void> _fetchAndSetProfile() async {
+    if (BackendService.token == null || BackendService.userId == null) return;
+    try {
+      final response = await http.get(
+        Uri.parse('${BackendService.baseUrl}/api/profile'),
+        headers: BackendService.headers(),
+      ).timeout(const Duration(seconds: 15));
+
+      if (response.statusCode == 200) {
+        final rawBody = response.body;
+        if (rawBody == 'null' || rawBody.isEmpty) {
+          _currentUser ??= UserModel(uid: BackendService.userId!);
+          return;
+        }
+        final data = jsonDecode(rawBody);
+        if (data == null) {
+          _currentUser ??= UserModel(uid: BackendService.userId!);
+          return;
+        }
+
+        await DatabaseHelper().saveSetting(
+            'cached_user_profile_${BackendService.userId}', rawBody);
+
+        final quitDateVal = data['quit_date'];
+        if (quitDateVal != null) {
+          await DatabaseHelper().saveSetting(
+              'user_quit_date_${BackendService.userId}', quitDateVal);
+        } else {
+          await DatabaseHelper()
+              .removeSetting('user_quit_date_${BackendService.userId}');
+        }
+        _currentUser = UserModel(
+          uid: BackendService.userId!,
+          email: data['email'],
+          displayName: data['display_name'],
+          photoUrl: data['photo_url'],
+          educationalInfo: data['educational_info'],
+          planDuration: data['plan_duration'],
+          quitDate: quitDateVal != null ? DateTime.parse(quitDateVal) : null,
+          aiQuitPlan: data['ai_quit_plan'],
+          age: data['age'],
+          gender: data['gender'],
+        );
+        await _setupNotificationsAndWelcome();
+      } else if (response.statusCode == 401 || response.statusCode == 403) {
+        debugPrint("Auth error in _fetchAndSetProfile. Clearing session.");
+        await _clearSession();
+      }
+    } catch (e) {
+      debugPrint("Error fetching profile from backend: $e");
+    }
+  }
+
+  Future<void> _setupNotificationsAndWelcome() async {
+    try {
+      final permission = await NotificationService().requestPermission();
+      if (permission) {
+        await NotificationService().scheduleAllDailyNotifications(
+          quitDate: _currentUser?.quitDate,
+        );
+        final uid = BackendService.userId;
+        final hasShownWelcomeStr =
+            await DatabaseHelper().getSetting('welcome_notification_shown_$uid');
+        final hasShownWelcome = hasShownWelcomeStr == 'true';
+        if (!hasShownWelcome && _currentUser?.displayName != null) {
+          await NotificationService().showWelcomeNotification(
+            _currentUser!.displayName!.split(' ').first,
+          );
+          await DatabaseHelper()
+              .saveSetting('welcome_notification_shown_$uid', 'true');
+        }
+      }
+    } catch (e) {
+      debugPrint("Error in _setupNotificationsAndWelcome: $e");
+    }
+  }
+
+  bool get isGuest => _currentUser?.uid == 'guest' || BackendService.token == null;
+
+  Future<void> continueAsGuest() async {
+    try {
+      _isLoading = true;
+      notifyListeners();
+
+      const guestId = 'guest';
+      BackendService.setAuth(null, guestId);
+      await DatabaseHelper().saveSetting('auth_user_id', guestId);
+      await DatabaseHelper().removeSetting('auth_access_token');
+
+      await _loadCachedProfile(guestId);
+      _currentUser ??= UserModel(
+        uid: guestId,
+        displayName: 'অতিথি ব্যবহারকারী',
+      );
+
+      _isLoading = false;
+      notifyListeners();
+    } catch (e) {
+      _isLoading = false;
+      notifyListeners();
+      debugPrint("Error continuing as guest: $e");
+    }
+  }
+
+  // ─── PUBLIC API ───
+
+  /// Call this after onboarding to persist all profile fields.
+  Future<void> updateUserData(UserModel updatedUser) async {
+    _currentUser = updatedUser;
+    notifyListeners();
+    try {
+      final userId = BackendService.userId ?? updatedUser.uid;
+      if (updatedUser.quitDate != null) {
+        await DatabaseHelper().saveSetting(
+            'user_quit_date_$userId',
+            updatedUser.quitDate!.toIso8601String());
+      } else {
+        await DatabaseHelper()
+            .removeSetting('user_quit_date_$userId');
+      }
+
+      final body = {
+        'id': userId,
+        'email': updatedUser.email,
+        'display_name': updatedUser.displayName,
+        'photo_url': updatedUser.photoUrl,
+        'educational_info': updatedUser.educationalInfo,
+        'plan_duration': updatedUser.planDuration,
+        'quit_date': updatedUser.quitDate?.toIso8601String(),
+        'ai_quit_plan': updatedUser.aiQuitPlan,
+        'age': updatedUser.age,
+        'gender': updatedUser.gender,
+        'updated_at': DateTime.now().toIso8601String(),
+      };
+
+      await DatabaseHelper().saveSetting(
+          'cached_user_profile_$userId', jsonEncode(body));
+
+      if (BackendService.token != null) {
+        await http
+            .post(
+              Uri.parse('${BackendService.baseUrl}/api/profile'),
+              headers: BackendService.headers(),
+              body: jsonEncode(body),
+            )
+            .timeout(const Duration(seconds: 15));
+      }
+    } catch (e) {
+      debugPrint("Error syncing user data: $e");
+    }
+  }
+
+  /// Refresh profile from backend.
+  Future<void> refreshProfile() async {
+    if (BackendService.token != null) {
+      await _fetchAndSetProfile();
+      notifyListeners();
+    }
+  }
+
+  Future<Map<String, dynamic>?> signInWithEmail(
+      String email, String password) async {
+    try {
+      _isLoading = true;
+      notifyListeners();
+      final response = await http
+          .post(
+            Uri.parse('${BackendService.baseUrl}/api/auth/signin'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'email': email, 'password': password}),
+          )
+          .timeout(const Duration(seconds: 20));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final token = data['access_token'] as String?;
+        final userId = (data['user'] as Map<String, dynamic>?)?['id'] as String?;
+        if (token != null && userId != null) {
+          await _saveSession(token, userId);
+          await _fetchAndSetProfile();
+        }
+        _isLoading = false;
+        notifyListeners();
+        return data;
+      } else {
+        _isLoading = false;
+        notifyListeners();
+        final err = jsonDecode(response.body);
+        throw err is Map ? err['detail'] ?? err.toString() : err.toString();
+      }
+    } catch (e) {
+      _isLoading = false;
+      notifyListeners();
+      debugPrint("Error signing in with email: $e");
+      rethrow;
+    }
+  }
+
+  Future<Map<String, dynamic>?> signUpWithEmail(
+      String email, String password) async {
+    try {
+      _isLoading = true;
+      notifyListeners();
+      final response = await http
+          .post(
+            Uri.parse('${BackendService.baseUrl}/api/auth/signup'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'email': email, 'password': password}),
+          )
+          .timeout(const Duration(seconds: 20));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final token = data['access_token'] as String?;
+        final userId = (data['user'] as Map<String, dynamic>?)?['id'] as String?;
+        if (token != null && userId != null) {
+          await _saveSession(token, userId);
+          await _fetchAndSetProfile();
+        }
+        _isLoading = false;
+        notifyListeners();
+        return data;
+      } else {
+        _isLoading = false;
+        notifyListeners();
+        final err = jsonDecode(response.body);
+        throw err is Map ? err['detail'] ?? err.toString() : err.toString();
+      }
+    } catch (e) {
+      _isLoading = false;
+      notifyListeners();
+      debugPrint("Error registering with email: $e");
+      rethrow;
+    }
+  }
+
+  /// Upload photo to backend (which uploads to Cloudinary) and update profile.
+  Future<void> updateProfilePhoto(String photoUrl) async {
+    try {
+      _isLoading = true;
+      notifyListeners();
+      if (BackendService.token != null && BackendService.userId != null) {
+        final body = {
+          'id': BackendService.userId,
+          'email': _currentUser?.email,
+          'display_name': _currentUser?.displayName,
+          'photo_url': photoUrl,
+          'updated_at': DateTime.now().toIso8601String(),
+        };
+        await http
+            .post(
+              Uri.parse('${BackendService.baseUrl}/api/profile'),
+              headers: BackendService.headers(),
+              body: jsonEncode(body),
+            )
+            .timeout(const Duration(seconds: 15));
+        if (_currentUser != null) {
+          _currentUser = _currentUser!.copyWith(photoUrl: photoUrl);
+        } else {
+          _currentUser = UserModel(
+            uid: BackendService.userId!,
+            email: _currentUser?.email,
+            photoUrl: photoUrl,
+            displayName: _currentUser?.displayName,
+          );
+        }
+      }
+      _isLoading = false;
+      notifyListeners();
+    } catch (e) {
+      _isLoading = false;
+      notifyListeners();
+      debugPrint("Error updating profile photo: $e");
+      rethrow;
+    }
+  }
+
+  /// Upload an image File to the backend and return the secure URL.
+  Future<String?> uploadProfilePhoto(File file) async {
+    if (BackendService.token == null) return null;
+    try {
+      final request = http.MultipartRequest(
+        'POST',
+        Uri.parse('${BackendService.baseUrl}/api/upload'),
+      );
+      request.headers['Authorization'] = 'Bearer ${BackendService.token}';
+      request.files.add(await http.MultipartFile.fromPath('file', file.path));
+      final streamed = await request.send().timeout(const Duration(seconds: 30));
+      final responseData = await streamed.stream.bytesToString();
+      if (streamed.statusCode == 200) {
+        final data = jsonDecode(responseData);
+        return data['secure_url'] as String?;
+      }
+      debugPrint('Upload failed: ${streamed.statusCode} $responseData');
+      return null;
+    } catch (e) {
+      debugPrint('Error uploading photo: $e');
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> signInWithGoogle() async {
+    try {
+      _isLoading = true;
+      notifyListeners();
+      const webClientId =
+          '810251320156-fnfum4mtk2f6j6egrek5mkii956ip9gi.apps.googleusercontent.com';
+      const iosClientId =
+          '810251320156-1rhkm4oapfp85jf92df6qk2425ldno68.apps.googleusercontent.com';
+      final GoogleSignIn googleSignIn = GoogleSignIn(
+        serverClientId: webClientId,
+        clientId: iosClientId,
+      );
+      final GoogleSignInAccount? googleUser = await googleSignIn.signIn();
+      if (googleUser == null) {
+        _isLoading = false;
+        notifyListeners();
+        return null;
+      }
+      final GoogleSignInAuthentication googleAuth =
+          await googleUser.authentication;
+      final idToken = googleAuth.idToken;
+      final accessToken = googleAuth.accessToken;
+      if (idToken == null) {
+        throw 'No ID Token found.';
+      }
+
+      final body = <String, String>{'idToken': idToken};
+      if (accessToken != null) body['accessToken'] = accessToken;
+
+      final response = await http
+          .post(
+            Uri.parse('${BackendService.baseUrl}/api/auth/signin-google'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 20));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final token = data['access_token'] as String?;
+        final userId = (data['user'] as Map<String, dynamic>?)?['id'] as String?;
+        if (token != null && userId != null) {
+          await _saveSession(token, userId);
+          await _fetchAndSetProfile();
+        }
+        _isLoading = false;
+        notifyListeners();
+        return data;
+      } else {
+        _isLoading = false;
+        notifyListeners();
+        final err = jsonDecode(response.body);
+        throw err is Map ? err['detail'] ?? err.toString() : err.toString();
+      }
+    } catch (e) {
+      _isLoading = false;
+      notifyListeners();
+      debugPrint("Error signing in with Google: $e");
+      rethrow;
+    }
+  }
+
+  Future<void> signOut() async {
+    try {
+      _isLoading = true;
+      notifyListeners();
+      try {
+        await _googleSignIn.disconnect();
+      } catch (e) {
+        debugPrint("Google disconnect error: $e");
+      }
+      await _googleSignIn.signOut();
+      await _clearSession();
+      NotificationService().cancelDailyNotifications().catchError((e) {
+        debugPrint("Error cancelling notifications: $e");
+      });
+      _isLoading = false;
+      notifyListeners();
+    } catch (e) {
+      _isLoading = false;
+      notifyListeners();
+      debugPrint("Error signing out: $e");
+    }
+  }
+}

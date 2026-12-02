@@ -1,0 +1,173 @@
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import '../services/notification_service.dart';
+import '../services/database_helper.dart';
+import '../services/backend_service.dart';
+import '../utils/time_utils.dart';
+
+class CheckInProvider extends ChangeNotifier {
+  bool _isLoading = true;
+  bool _hasCheckedInToday = false;
+  bool? _usedTobacco;
+  double _cravingLevel = 5;
+  String? _selectedMood;
+
+  bool get isLoading => _isLoading;
+  bool get hasCheckedInToday => _hasCheckedInToday;
+  bool? get usedTobacco => _usedTobacco;
+  double get cravingLevel => _cravingLevel;
+  String? get selectedMood => _selectedMood;
+
+  CheckInProvider() {
+    loadCheckInStatus();
+  }
+
+  Future<void> loadCheckInStatus() async {
+    _isLoading = true;
+    notifyListeners();
+
+    try {
+      final userId = BackendService.userId ?? 'guest';
+      final today = TimeUtils.todayBstDateString;
+
+      final cachedCheckIn = await DatabaseHelper().getCheckIn(userId, today);
+
+      if (cachedCheckIn != null) {
+        _hasCheckedInToday = true;
+        _usedTobacco = cachedCheckIn['used_tobacco'] as bool?;
+        _cravingLevel = cachedCheckIn['craving_level'] as double? ?? 5.0;
+        _selectedMood = cachedCheckIn['mood'] as String?;
+      } else {
+        _hasCheckedInToday = false;
+        _usedTobacco = null;
+        _cravingLevel = 5.0;
+        _selectedMood = null;
+      }
+
+      // Notify listeners immediately so the UI loads from cache first
+      _isLoading = false;
+      notifyListeners();
+
+      final quitDateStr =
+          await DatabaseHelper().getSetting('user_quit_date_$userId');
+      final quitDate =
+          quitDateStr != null ? DateTime.tryParse(quitDateStr) : null;
+      await NotificationService().scheduleEveningCheckIn(
+        quitDate: quitDate,
+        forceTomorrow: _hasCheckedInToday,
+      );
+
+      // If logged in, fetch from backend in background to verify/sync
+      if (userId != 'guest' && BackendService.token != null) {
+        try {
+          final response = await http
+              .get(
+                Uri.parse('${BackendService.baseUrl}/api/checkins/today'),
+                headers: BackendService.headers(),
+              )
+              .timeout(const Duration(seconds: 10));
+
+          if (response.statusCode == 200 && response.body != 'null') {
+            final data = jsonDecode(response.body);
+            if (data != null) {
+              _hasCheckedInToday = true;
+              _usedTobacco = data['used_tobacco'] as bool?;
+              _cravingLevel =
+                  (data['craving_level'] as num?)?.toDouble() ?? 5.0;
+              _selectedMood = data['mood'] as String?;
+
+              // Update SQLite cache
+              await DatabaseHelper().saveCheckIn(
+                userId,
+                today,
+                _selectedMood ?? 'Normal',
+                _cravingLevel,
+                _usedTobacco ?? false,
+              );
+              notifyListeners();
+            }
+          }
+        } catch (e) {
+          debugPrint("Error syncing check-in from backend: $e");
+        }
+      }
+    } catch (e) {
+      debugPrint("Error loading check-in status: $e");
+    }
+  }
+
+  void setUsedTobacco(bool? value) {
+    _usedTobacco = value;
+    notifyListeners();
+  }
+
+  void setCravingLevel(double value) {
+    _cravingLevel = value;
+    notifyListeners();
+  }
+
+  void setSelectedMood(String? mood) {
+    _selectedMood = mood;
+    notifyListeners();
+  }
+
+  Future<void> submitCheckIn() async {
+    try {
+      final userId = BackendService.userId ?? 'guest';
+      final today = TimeUtils.todayBstDateString;
+
+      // Save locally to SQLite first for speed
+      await DatabaseHelper().saveCheckIn(
+        userId,
+        today,
+        _selectedMood ?? 'Normal',
+        _cravingLevel,
+        _usedTobacco ?? false,
+      );
+
+      _hasCheckedInToday = true;
+      notifyListeners();
+
+      final quitDateStr =
+          await DatabaseHelper().getSetting('user_quit_date_$userId');
+      final quitDate =
+          quitDateStr != null ? DateTime.tryParse(quitDateStr) : null;
+      await NotificationService().scheduleEveningCheckIn(
+        quitDate: quitDate,
+        forceTomorrow: true,
+      );
+
+      if (userId != 'guest' && BackendService.token != null) {
+        try {
+          await http
+              .post(
+                Uri.parse('${BackendService.baseUrl}/api/checkins'),
+                headers: BackendService.headers(),
+                body: jsonEncode({
+                  'user_id': userId,
+                  'check_in_date': today,
+                  'craving_level': _cravingLevel.toInt(),
+                  'mood': _selectedMood ?? 'Normal',
+                  'used_tobacco': _usedTobacco ?? false,
+                }),
+              )
+              .timeout(const Duration(seconds: 10));
+        } catch (e) {
+          debugPrint("Error syncing check-in to backend: $e");
+        }
+      }
+    } catch (e) {
+      debugPrint("Error saving check-in status: $e");
+    }
+  }
+
+  void clearDraft() {
+    if (!_hasCheckedInToday) {
+      _usedTobacco = null;
+      _cravingLevel = 5.0;
+      _selectedMood = null;
+      notifyListeners();
+    }
+  }
+}
